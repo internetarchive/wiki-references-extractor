@@ -1,16 +1,32 @@
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
 import requests
 try:
-    from dotenv import load_dotenv  # type: ignore
+    from dotenv import dotenv_values  # type: ignore
 except Exception:  # pragma: no cover - optional dependency
-    def load_dotenv(*_args, **_kwargs):  # type: ignore
-        return False
+    dotenv_values = None
 
 
 _ENV_LOADED = False
+
+#: the only keys read from a `.env`: the file found may belong to another project (the
+#: search goes up from the working directory), so nothing else in it reaches os.environ
+_ENV_KEYS = ("CONTACT_EMAIL", "SECONDARY_USER_AGENT")
+
+#: (connect, read) seconds for every request to a wiki
+HTTP_TIMEOUT = (10, 60)
+
+_DOMAIN_RE = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")
+
+
+def _check_domain(domain: str) -> str:
+    """A wiki's domain is a lowercase host name; anything else would change the URL asked."""
+    if not isinstance(domain, str) or not _DOMAIN_RE.fullmatch(domain):
+        raise ValueError(f"not a wiki domain: {domain!r}")
+    return domain
 
 
 def _iter_candidate_dotenv_paths() -> list[Path]:
@@ -81,19 +97,19 @@ def _load_env_once() -> None:
         if not dotenv_path.exists():
             continue
 
-        # Prefer python-dotenv when available (it handles escapes, export, etc.)
-        loaded = False
-        try:
-            loaded = bool(load_dotenv(dotenv_path=dotenv_path, override=False))
-        except TypeError:
-            # Our stub doesn't accept keyword args; fall back to manual parse below.
-            loaded = False
-        except Exception:
-            loaded = False
-
-        if not loaded:
-            for k, v in _parse_env_file(dotenv_path).items():
-                os.environ.setdefault(k, v)
+        # Prefer python-dotenv when available (it handles escapes, export, etc.); it only
+        # reads here, as the manual parser does
+        values = None
+        if dotenv_values is not None:
+            try:
+                values = dotenv_values(dotenv_path)
+            except Exception:
+                values = None
+        if values is None:
+            values = _parse_env_file(dotenv_path)
+        for k in _ENV_KEYS:
+            if values.get(k) is not None:
+                os.environ.setdefault(k, values[k])
 
         # Stop after the first `.env` we find; env vars still override.
         break
@@ -130,7 +146,7 @@ def get_current_timestamp():
     return now.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 def get_wikipedia_article(domain, title, timestamp):
-    url = f"https://{domain}/w/api.php"
+    url = f"https://{_check_domain(domain)}/w/api.php"
     continue_token = None
 
     # Query for revisions, and stop once the target revision is found
@@ -148,7 +164,7 @@ def get_wikipedia_article(domain, title, timestamp):
             params["rvcontinue"] = continue_token
         response = None
         try:
-            response = requests.get(url, params=params, headers=get_header())
+            response = requests.get(url, params=params, headers=get_header(), timeout=HTTP_TIMEOUT)
             response.raise_for_status()
             data = response.json()
         except Exception as e:
@@ -185,7 +201,7 @@ def get_wikipedia_article(domain, title, timestamp):
                         }
                         content_response = None
                         try:
-                            content_response = requests.get(url, params=content_params, headers=get_header())
+                            content_response = requests.get(url, params=content_params, headers=get_header(), timeout=HTTP_TIMEOUT)
                             content_response.raise_for_status()
                             content_data = content_response.json()
                         except Exception as e:
