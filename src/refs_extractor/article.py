@@ -376,7 +376,83 @@ def _scan_sfn_templates(wikitext: str, ignored_spans, occupied_spans, domain: st
     return results
 
 
+#: What a level-2 heading is. Kept as the specification: ``_level2_headings`` returns
+#: exactly its ``finditer`` matches (tests/test_linear_scans.py compares them), without
+#: its cubic backtracking on a heading line with long runs of spaces.
 _LEVEL2_HEADING_RE = re.compile(r"(?m)^==(?!=)\s*(.*?)\s*==(?!=)\s*$")
+
+_LEVEL2_CANDIDATE_RE = re.compile(r"(?m)^==(?!=)")
+_WHITESPACE_RUN_RE = re.compile(r"\s*")
+
+
+def _heading_at_start(s: str):
+    """The match of r"==(?!=)\\s*(.*?)\\s*==(?!=)\\s*$" (MULTILINE) at position 0 of
+    ``s``, as (end, group1), or None, in time linear in len(s).
+
+    The regex's choices, reproduced: W1 (\\s*) greedy, the group lazy and within one
+    line, W2 (\\s*) greedy, which can only stop where "==" starts, then \\s*$ backing off
+    to the last line end in its run (\\s matches newlines, so a match can span lines).
+    """
+    n = len(s)
+    ws_end = [n] * (n + 1)          # end of the whitespace run starting at i
+    for i in range(n - 1, -1, -1):
+        ws_end[i] = ws_end[i + 1] if s[i].isspace() else i
+    prev_nl = [-1] * (n + 1)        # last "\n" at or before i
+    last = -1
+    for i in range(n):
+        if s[i] == "\n":
+            last = i
+        prev_nl[i] = last
+    eol = [n] * (n + 1)             # first "\n" at or after i
+    for i in range(n - 1, -1, -1):
+        eol[i] = i if s[i] == "\n" else eol[i + 1]
+
+    def close(q):
+        """The match end if "==" at q closes the heading, else -1."""
+        if not (s.startswith("==", q) and (q + 2 == n or s[q + 2] != "=")):
+            return -1
+        x = q + 2
+        e = ws_end[x]
+        if e == n:
+            return n
+        r = prev_nl[e - 1] if e > 0 else -1
+        return r if r >= x else -1
+
+    next_good = [n + 1] * (n + 2)   # the first group end >= p after which the heading closes
+    for p in range(n, -1, -1):
+        next_good[p] = p if close(ws_end[p]) >= 0 else next_good[p + 1]
+    for t in range(ws_end[2], 1, -1):   # where the group starts, W1 longest first
+        p = next_good[t]
+        if p <= eol[t]:
+            return close(ws_end[p]), s[t:p]
+    return None
+
+
+def _level2_headings(s: str):
+    """The matches of re.compile(r"(?m)^==(?!=)\\s*(.*?)\\s*==(?!=)\\s*$").finditer(s),
+    as (start, end, group1), in linear time; that regex backtracks cubically on a heading
+    line with long runs of spaces (2,000 spaces: 5.6 s)."""
+    n = len(s)
+    out = []
+    pos = 0
+    while True:
+        m = _LEVEL2_CANDIDATE_RE.search(s, pos)
+        if m is None:
+            return out
+        found = m.start()
+        # all an attempt can look at: the W1 run, the line it ends on, the whitespace after
+        # that line, a closing "==" and the whitespace after it. The window ends on a
+        # character that is not whitespace (or at the end of s), so \\s*$ sees the same.
+        t_max = _WHITESPACE_RUN_RE.match(s, found + 2).end()
+        e = s.find("\n", t_max)
+        w = _WHITESPACE_RUN_RE.match(s, e).end() if e != -1 else n
+        hi = _WHITESPACE_RUN_RE.match(s, min(w + 2, n)).end()
+        hit = _heading_at_start(s[found:hi + 1])
+        if hit is None:
+            pos = found + 1
+            continue
+        out.append((found, found + hit[0], hit[1]))
+        pos = found + hit[0]
 
 
 def _iter_level2_sections(wikitext: str):
@@ -384,21 +460,19 @@ def _iter_level2_sections(wikitext: str):
 
     title_text for the lead section is "".
     """
-    matches = list(_LEVEL2_HEADING_RE.finditer(wikitext))
+    matches = _level2_headings(wikitext)
     if not matches:
         yield "", 0, len(wikitext), 0
         return
 
     # Lead
-    first = matches[0]
-    yield "", 0, first.start(), 0
+    yield "", 0, matches[0][0], 0
 
-    for idx, m in enumerate(matches):
-        title = m.group(1).strip()
-        body_start = m.end() + (1 if m.end() < len(wikitext) and wikitext[m.end():m.end() + 1] == "\n" else 0)
-        section_start = m.start()
-        section_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(wikitext)
-        yield title, section_start, section_end, body_start
+    for idx, (m_start, m_end, group) in enumerate(matches):
+        title = group.strip()
+        body_start = m_end + (1 if m_end < len(wikitext) and wikitext[m_end:m_end + 1] == "\n" else 0)
+        section_end = matches[idx + 1][0] if idx + 1 < len(matches) else len(wikitext)
+        yield title, m_start, section_end, body_start
 
 
 def _has_unclosed_braces(text: str) -> bool:
@@ -551,6 +625,28 @@ def _scan_external_links(wikitext: str, ignored_spans, occupied_spans, found_url
 
     return results
 
+def _strip_comments(s: str) -> str:
+    """re.sub(r'<!--.*?-->', '', s) in linear time (no DOTALL: a comment ends on its line)."""
+    out = []
+    pos = 0  # copied up to here
+    i = s.find("<!--")
+    while i != -1:
+        nl = s.find("\n", i + 4)
+        end = nl if nl != -1 else len(s)
+        j = s.find("-->", i + 4, end)
+        if j != -1:
+            out.append(s[pos:i])
+            pos = j + 3
+            i = s.find("<!--", pos)
+        else:
+            # no start before this line's end can close either
+            if nl == -1:
+                break
+            i = s.find("<!--", nl + 1)
+    out.append(s[pos:])
+    return "".join(out)
+
+
 def extract_all(wikitext, domain: str = "en.wikipedia.org", template_cache: dict | None = None):
     """Extract references and named-ref reuse events from wikitext.
 
@@ -619,7 +715,7 @@ def extract_all(wikitext, domain: str = "en.wikipedia.org", template_cache: dict
     seen_texts = set()
 
     for c in candidates:
-        ref_text = re.sub(r'<!--.*?-->', '', c["raw_reference"])
+        ref_text = _strip_comments(c["raw_reference"])
         start = c.get("offset_start")
         end = c.get("offset_end")
         if ref_text in seen_texts:
