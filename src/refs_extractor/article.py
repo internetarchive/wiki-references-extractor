@@ -1,6 +1,7 @@
 import mwparserfromhell
 import re
 import sys
+from bisect import bisect_right
 from .wikilist import extract_list_items
 from .wikiapi import get_current_timestamp, get_wikipedia_article
 from .wiki_config import get_reference_sections, get_citation_template_prefixes, get_citation_template_exact, get_shorthand_templates
@@ -189,10 +190,10 @@ class _SpanSet:
 
 
 def _span_contains(pos: int, spans) -> bool:
-    for s, e in spans:
-        if s <= pos < e:
-            return True
-    return False
+    """Whether one of ``spans`` holds ``pos``. The spans must be in order and not overlap,
+    as ``_find_comment_spans`` returns them."""
+    i = bisect_right(spans, (pos, sys.maxsize)) - 1
+    return i >= 0 and pos < spans[i][1]
 
 
 def _find_comment_spans(wikitext: str):
@@ -245,6 +246,7 @@ def _scan_ref_tags(wikitext: str, ignored_spans, reuses=None):
     # Offsets found in ``lower`` index ``wikitext``, so it must keep every position. "\u0130" is the
     # only character whose lowercase form is longer (two characters).
     lower = wikitext.replace("\u0130", "i").lower()
+    more_closing_tags = True
 
     while i < n:
         start = lower.find("<ref", i)
@@ -301,9 +303,10 @@ def _scan_ref_tags(wikitext: str, ignored_spans, reuses=None):
             i = end
             continue
 
-        close_start = lower.find("</ref>", tag_open_end)
+        close_start = lower.find("</ref>", tag_open_end) if more_closing_tags else -1
         if close_start == -1:
             # Malformed / unclosed tag; treat opening tag as the reference
+            more_closing_tags = False
             end = tag_open_end
         else:
             end = close_start + len("</ref>")
@@ -321,12 +324,28 @@ def _scan_ref_tags(wikitext: str, ignored_spans, reuses=None):
 
 
 
+_BRACES_RE = re.compile(r"\{\{|\}\}")
+
+
+def _template_ends(wikitext: str) -> dict:
+    """The end of the template that starts at each ``{{``, for those that close."""
+    ends = {}
+    open_starts = []
+    for m in _BRACES_RE.finditer(wikitext):
+        if m.group() == "{{":
+            open_starts.append(m.start())
+        elif open_starts:
+            ends[open_starts.pop()] = m.end()
+    return ends
+
+
 def _scan_sfn_templates(wikitext: str, ignored_spans, occupied_spans, domain: str = "en.wikipedia.org"):
     """Standalone shorthand templates (``wikis.yaml`` ``shorthand_templates``)."""
     results = []
     n = len(wikitext)
     i = 0
     shorthand = set(get_shorthand_templates(domain))
+    ends = None  # found once, when the first shorthand template is
 
     while i < n:
         start = wikitext.find("{{", i)
@@ -350,28 +369,16 @@ def _scan_sfn_templates(wikitext: str, ignored_spans, occupied_spans, domain: st
             i = start + 2
             continue
 
-        # Balanced brace scan
-        depth = 0
-        k = start
-        while k < n - 1:
-            if wikitext.startswith("{{", k):
-                depth += 1
-                k += 2
-                continue
-            if wikitext.startswith("}}", k):
-                depth -= 1
-                k += 2
-                if depth == 0:
-                    end = k
-                    results.append({
-                        "raw_reference": wikitext[start:end],
-                        "offset_start": start,
-                        "offset_end": end,
-                        "reference_name": None,
-                    })
-                    break
-                continue
-            k += 1
+        if ends is None:
+            ends = _template_ends(wikitext)
+        end = ends.get(start)
+        if end is not None:
+            results.append({
+                "raw_reference": wikitext[start:end],
+                "offset_start": start,
+                "offset_end": end,
+                "reference_name": None,
+            })
 
         i = start + 2
 
@@ -477,62 +484,45 @@ def _iter_level2_sections(wikitext: str):
         yield title, m_start, section_end, body_start
 
 
-def _has_unclosed_braces(text: str) -> bool:
-    depth = 0
-    i = 0
-    while i < len(text) - 1:
-        if text[i] == '{' and text[i + 1] == '{':
-            depth += 1
-            i += 2
-        elif text[i] == '}' and text[i + 1] == '}':
-            depth -= 1
-            i += 2
-        else:
-            i += 1
-    return depth > 0
+def _brace_depth(text: str) -> int:
+    """How many more ``{{`` than ``}}`` a text has."""
+    return sum(1 if m.group() == "{{" else -1 for m in _BRACES_RE.finditer(text))
 
 
 def _extract_list_items_with_offsets(section_text: str, base_offset: int):
     items = []
     pos = 0
     n = len(section_text)
-    current_start = None
-    current_end = None
-    current_text = ""
-    inside_item = False
+    item_start = None  # offsets in section_text; None outside an item
+    item_end = None
+    depth = 0          # _brace_depth of the item so far: a pair never spans two lines
+
+    def finish():
+        items.append((section_text[item_start:item_end], base_offset + item_start, base_offset + item_end))
 
     while pos < n:
         line_end = section_text.find("\n", pos)
         if line_end == -1:
             line_end = n
-            line_nl_len = 0
-        else:
-            line_nl_len = 1
-
         line = section_text[pos:line_end]
 
-        if line.startswith("*") or line.startswith("#"):
-            if inside_item and current_start is not None and current_end is not None:
-                items.append((current_text, current_start, current_end))
-            inside_item = True
-            current_start = base_offset + pos
-            current_text = line
-            current_end = base_offset + line_end
-        elif inside_item and (line.startswith(" ") or _has_unclosed_braces(current_text)):
-            current_text += "\n" + line
-            current_end = base_offset + line_end
-        elif not (line.startswith(" ") or line.startswith("*") or line.startswith("#")):
-            if inside_item and current_start is not None and current_end is not None:
-                items.append((current_text, current_start, current_end))
-            inside_item = False
-            current_start = None
-            current_end = None
-            current_text = ""
+        if line.startswith(("*", "#")):
+            if item_start is not None:
+                finish()
+            item_start, item_end = pos, line_end
+            depth = _brace_depth(line)
+        elif item_start is not None and (line.startswith(" ") or depth > 0):
+            item_end = line_end
+            depth += _brace_depth(line)
+        elif not line.startswith(" "):
+            if item_start is not None:
+                finish()
+            item_start = None
 
-        pos = line_end + line_nl_len
+        pos = line_end + 1
 
-    if inside_item and current_start is not None and current_end is not None:
-        items.append((current_text, current_start, current_end))
+    if item_start is not None:
+        finish()
 
     return items
 
@@ -588,14 +578,18 @@ def _scan_external_links(wikitext: str, ignored_spans, occupied_spans, found_url
     n = len(wikitext)
 
     # 1) Bracketed external links: [http://... label]
+    bracket = newline = 0  # the first "]" and line end after ``start``; -1 when there is none
     for m in _BRACKETED_EXTLINK_RE.finditer(wikitext):
         start = m.start()
+        if 0 <= bracket <= start:
+            bracket = wikitext.find("]", start + 1)
+        if 0 <= newline <= start:
+            newline = wikitext.find("\n", start)
         if _span_contains(start, ignored_spans) or occupied_spans.overlaps(start, start + 1):
             continue
-        end = wikitext.find("]", start + 1)
-        if end == -1 or "\n" in wikitext[start:end]:
+        if bracket == -1 or 0 <= newline < bracket:
             continue
-        end += 1
+        end = bracket + 1
         if occupied_spans.overlaps(start, end):
             continue
         raw = wikitext[start:end]
