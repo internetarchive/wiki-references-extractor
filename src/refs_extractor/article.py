@@ -242,7 +242,9 @@ def _scan_ref_tags(wikitext: str, ignored_spans, reuses=None):
     results = []
     n = len(wikitext)
     i = 0
-    lower = wikitext.lower()
+    # Offsets found in ``lower`` index ``wikitext``, so it must keep every position. "\u0130" is the
+    # only character whose lowercase form is longer (two characters).
+    lower = wikitext.replace("\u0130", "i").lower()
 
     while i < n:
         start = lower.find("<ref", i)
