@@ -10,7 +10,9 @@ dependencies = [
     "requests>=2.31.0",
     "python-dotenv>=1.0.0",
     "pyyaml>=6.0",
-    "wiki-citation-normalizer>=0.1.0",
+    # by commit, from IA's repository: the name is not registered on PyPI (anyone could
+    # publish it there), and the normalizer's output is what citation hashes are made from
+    "wiki-citation-normalizer @ git+https://github.com/internetarchive/wiki-references-normalizer@0a38665023613e5500a51053e08d620cd4e3cc1b",
 ]
 
 [project.optional-dependencies]

@@ -28,9 +28,12 @@ Requires Python 3.10 or newer.
 
 4. `python -m pip install --upgrade pip` (an editable install of a
    `pyproject.toml`-only package needs pip 21.3 or newer), then
-   `pip install git+https://github.com/internetarchive/wiki-references-normalizer && pip install -e .`
-   (inside the WCD monorepo, where this repository is the `packages/extractor`
-   submodule, `uv sync` at the workspace root does this for you)
+   `pip install -e .`. This also installs the
+   [normalizer](https://github.com/internetarchive/wiki-references-normalizer)
+   from GitHub, at the commit pinned in `pyproject.toml` (its name is not on PyPI, so
+   it is never fetched from there). Inside the WCD monorepo, where this repository is
+   the `packages/extractor` submodule, `uv sync` at the workspace root installs both
+   from the submodules instead.
 
 5. Copy `example.env` to `.env` and configure your contact email. Optionally, add a secondary product token to the User-Agent:
 
