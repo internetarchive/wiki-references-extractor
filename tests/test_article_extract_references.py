@@ -206,3 +206,23 @@ def test_template_parameter_values_are_stripped():
     out = extract_all("X <ref>{{cite web |url= https://a.example/x |title= T \n}}</ref>")
     params = out["references"][0]["templates"][0]["parameters"]
     assert params == [{"key": "url", "value": "https://a.example/x"}, {"key": "title", "value": "T"}]
+
+
+def test_offsets_after_a_dotted_capital_i():
+    # "\u0130".lower() is two characters long, so offsets into lowercased text drift after one
+    wikitext = (
+        '\u0130stanbul <REF name="a">{{Cite web|url=https://example.com/1}}</REF> \u0130zmir'
+        '<ref name="a"/> <ref>\u0130kinci</ref>'
+    )
+    out = extract_all(wikitext, domain="tr.wikipedia.org")
+    spans = [(r["offset_start"], r["length"]) for r in out["references"] + out["reuses"]]
+    assert [wikitext[start:start + length] for start, length in spans] == [
+        '<REF name="a">{{Cite web|url=https://example.com/1}}</REF>',
+        "<ref>\u0130kinci</ref>",
+        '<ref name="a"/>',
+    ]
+    assert [r["raw_reference"] for r in out["references"]] == [
+        '<REF name="a">{{Cite web|url=https://example.com/1}}</REF>',
+        "<ref>\u0130kinci</ref>",
+    ]
+    assert [r["ref_name"] for r in out["reuses"]] == ["a"]
